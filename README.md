@@ -13,7 +13,7 @@ requests per second using a deterministic `LLM_PROVIDER=mock` mode — no extern
 required.
 
 ```
-   status: reference implementation · monorepo · Go 1.23+ · Python 3.12+ · PostgreSQL 16 (pgvector) · Redis 7 · Redpanda
+   status: reference implementation · monorepo · Go 1.26+ · Python 3.12+ · PostgreSQL 16 (pgvector) · Redis 7 · Redpanda
 ```
 
 ---
@@ -141,10 +141,12 @@ sequenceDiagram
     participant G as gateway-go
     participant PG as PostgreSQL
     participant K as Redpanda
+    participant R as Redis
     participant A as agent-py
+    participant CO as Reviewer
 
     C->>G: POST /evaluate-transaction (X-Idempotency-Key)
-    G->>G: Redis SET NX idempotency lock + token bucket
+    G->>R: SET NX idempotency lock + token bucket
     G->>PG: INSERT workflow (PENDING_AGENT_REVIEW)<br/>+ INSERT outbox_event — one transaction
     G-->>C: 202 Accepted {workflow_id}
 
@@ -155,7 +157,7 @@ sequenceDiagram
     end
 
     K->>A: consume tx.evaluation.requested
-    A->>A: Redis velocity (24h window, ZADD NX)
+    A->>R: velocity update/check (24h window, ZADD NX)
     A->>PG: regulatory_rules RAG lookup (pgvector)
     A->>G: POST /internal/v1/llm/chat (structured JSON)
     G-->>A: {risk_score, flags, reasoning, ...}
@@ -167,7 +169,6 @@ sequenceDiagram
 
     alt risk 0.50–0.85
         C->>G: GET /workflows/{id} → REQUIRES_HITL_APPROVAL
-        CO=Reviewer
         CO->>G: POST /decide (APPROVE, expected_version)
         G->>PG: transition → HITL_APPROVED + audit event
     end
@@ -236,7 +237,7 @@ aegisflow/
 ├── benchmarks/
 │   └── loadtest.k6.js             # idempotency / cache / e2e scenarios
 └── services/
-    ├── gateway-go/                # Go 1.23+, pgx/v5, go-redis, franz-go
+    ├── gateway-go/                # Go 1.26+, pgx/v5, go-redis, franz-go
     │   ├── cmd/server/            # wiring, graceful shutdown
     │   └── internal/
     │       ├── api/               # HTTP handlers (ingest, decide, LLM chat, ops)
@@ -259,7 +260,11 @@ aegisflow/
         │   ├── agent.py           # tool orchestration + prompt building
         │   ├── tools.py           # velocity (Redis Lua), regulatory RAG (pgvector)
         │   ├── llm_client.py      # gateway client with retry classification
+        │   ├── embedder_factory.py # mock vs Gemini embedder selection
         │   ├── embeddings.py      # mock (hashing trick) + Gemini embedders
+        │   ├── errors.py          # retryable/non-retryable error types
+        │   ├── logging_setup.py   # structlog configuration
+        │   ├── metrics.py         # Prometheus metrics
         │   └── seed.py            # sample MAS/BNM/HKMA rules
         └── tests/                 # pytest (unit + integration against Postgres/Redis)
 ```
@@ -274,14 +279,15 @@ aegisflow/
 | `/api/v1/workflows/{id}` | GET | Inspect a workflow | Full record incl. `status`, `risk_score`, `agent_reasoning`, `version`. |
 | `/api/v1/workflows/{id}/decide` | POST | Maker-checker decision | Only from `REQUIRES_HITL_APPROVAL`. Body `{reviewer_id, decision: APPROVE\|REJECT, review_notes?, expected_version?}`. `409` with `current_status` on wrong state. |
 | `/internal/v1/llm/chat` | POST | Structured risk assessment (agent only) | Body `{tenant_id, prompt, bypass_cache}`. Rate-limited per tenant; returns `{cache_hit, model_used, latency_ms, output{risk_score, flags, reasoning, recommended_action}}`. |
-| `/healthz`, `/readyz`, `/metrics` | GET | Ops | Both services. Readiness pings Postgres/Redis (gateway also reports Kafka consumer readiness in the agent). |
+| `/healthz`, `/readyz`, `/metrics` | GET | Ops | Both services. Readiness pings Postgres/Redis; the agent also reports its Kafka consumer readiness. |
 
 ---
 
 ## Configuration
 
-All defaults are production-sane but sized for a laptop. The full matrix lives in
-`.env.example` (copy to `.env` and edit).
+All defaults are production-sane but sized for a laptop. The common tunables live in
+`.env.example` (copy to `.env` and edit); additional defaults are documented in the
+service configs.
 
 ### gateway-go (selection)
 
@@ -345,8 +351,9 @@ make seed              # sample MAS/BNM/HKMA rules (LLM_PROVIDER=mock embeddings
 # either run everything in Docker (builds both services) ...
 make up-all
 
-# ... or against your local go toolchain
+# ... or run both services from source (use two terminals)
 cd services/gateway-go && go run ./cmd/server
+cd services/agent-py && .venv/bin/python -m app.main
 ```
 
 Smoke test the loop (needs both services):
@@ -458,8 +465,10 @@ check).
 
 The compose defaults (`RATE_LIMIT_RPM=60000`, `RATE_LIMIT_TPM=60,000,000`, mock provider)
 keep rate limiting out of the way for the smoke profile, but at full-profile rates the
-*e2e* path funnels through two shared budgets — the `default-tenant` ingestion bucket and
-the agent's single `internal-agent` LLM tenant (both 1000 rps). For sustained high load:
+*e2e* path funnels through the agent's single `internal-agent` LLM tenant (1000 rps).
+The k6 script gives every VU its own `X-Tenant-ID` for ingestion, but clients that omit
+`X-Tenant-ID` share the `default-tenant` ingestion bucket (also 1000 rps). For sustained
+high load:
 
 ```bash
 RATE_LIMIT_RPM=300000 RATE_LIMIT_TPM=300000000 AGENT_CONCURRENCY=64 \
