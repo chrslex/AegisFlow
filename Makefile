@@ -13,7 +13,7 @@ MIGRATIONS := $(filter-out migrations/seed%,$(sort $(wildcard migrations/*.sql))
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up up-all down stop restart ps logs migrate topics seed agent-setup psql redis-cli test test-integration loadtest
+.PHONY: help up up-all down stop restart ps logs migrate topics seed agent-setup psql redis-cli test test-integration loadtest loadtest-full loadtest-cold
 
 help: ## Show available make targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -92,10 +92,12 @@ test-integration: ## Run Go and Python tests that need the running Postgres/Redi
 	cd services/gateway-go && TEST_DATABASE_URL=$(TEST_DATABASE_URL) LLM_PROVIDER=mock go test -race -count=1 ./...
 	cd $(AGENT_DIR) && TEST_DATABASE_URL=$(TEST_DATABASE_URL) TEST_REDIS_URL=$(TEST_REDIS_URL) LLM_PROVIDER=mock .venv/bin/python -m pytest -q
 
-loadtest: ## Run k6 load test benchmark
-	@if [ -f benchmarks/loadtest.k6.js ]; then \
-		k6 run benchmarks/loadtest.k6.js; \
-	else \
-		echo "Load test script not found at benchmarks/loadtest.k6.js."; \
-		exit 1; \
-	fi
+loadtest: ## Run k6 load test against the stack (PROFILE=smoke|full; see README.md)
+	k6 run -e PROFILE=$${PROFILE:-smoke} benchmarks/loadtest.k6.js
+
+loadtest-full: ## Sustained load profile (idempotency + cache + e2e ramp to 200 VUs)
+	k6 run -e PROFILE=full benchmarks/loadtest.k6.js
+
+loadtest-cold: ## Smoke profile with an emptied semantic cache (cold-start measurement)
+	docker exec aegisflow-postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB) -c "TRUNCATE llm_semantic_cache"
+	k6 run -e PROFILE=$${PROFILE:-smoke} benchmarks/loadtest.k6.js
